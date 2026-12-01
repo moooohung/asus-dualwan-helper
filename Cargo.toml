@@ -1,0 +1,10 @@
+[package]
+name = "asus-dualwan-helper"
+version = "0.1.0"
+edition = "2021"
+description = "초간단 ASUS 듀얼 WAN 은행·게임 안전 모드 도우미"
+
+[dependencies]
+eframe = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

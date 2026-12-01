@@ -1,0 +1,4 @@
+/target
+tasks.md
+*.log
+config.json
