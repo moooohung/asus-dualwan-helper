@@ -20,8 +20,15 @@ use std::io::Write;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
+fn is_askpass_invocation(args: &[String], has_mode_env: bool, has_secret_env: bool) -> bool {
+    has_mode_env || has_secret_env || args.iter().any(|arg| arg == "--askpass")
+}
+
 fn main() -> eframe::Result<()> {
-    if std::env::args().any(|arg| arg == "--askpass") {
+    let args: Vec<String> = std::env::args().collect();
+    let has_mode_env = std::env::var_os(ssh::ASKPASS_MODE_ENV).is_some();
+    let has_secret_env = std::env::var_os(ssh::ASKPASS_ENV).is_some();
+    if is_askpass_invocation(&args, has_mode_env, has_secret_env) {
         let secret = std::env::var(ssh::ASKPASS_ENV).unwrap_or_default();
         let mut stdout = std::io::stdout().lock();
         let _ = writeln!(stdout, "{secret}");
@@ -57,6 +64,7 @@ struct DualWanApp {
     password: String,
     status: Option<RouterStatus>,
     custom_target: String,
+    apply_all_devices: bool,
     settings_open: bool,
     rules_open: bool,
     confirm_clear_all: bool,
@@ -84,6 +92,7 @@ impl DualWanApp {
             password,
             status: None,
             custom_target: String::new(),
+            apply_all_devices: true,
             settings_open,
             rules_open: false,
             confirm_clear_all: false,
@@ -192,14 +201,13 @@ impl DualWanApp {
         });
     }
 
-    fn trigger_add_targets(&mut self, ctx: &egui::Context, title: String, domains: Vec<String>) {
+    fn trigger_add_targets(&mut self, ctx: &egui::Context, title: String, domains: Vec<String>, src_scope: String) {
         let target = self.ssh_target();
-        let pc_ip = self.cfg.pc_ip.trim().to_string();
         let current_rules = self.status.as_ref().map(|s| s.rules.clone());
 
         self.spawn_job(ctx, &format!("{title} 주소 찾아서 추가하는 중..."), move || {
             let domain_refs: Vec<&str> = domains.iter().map(String::as_str).collect();
-            let resolved = resolve_targets_to_rules(&domain_refs, &pc_ip, WanUnit::Primary)?;
+            let resolved = resolve_targets_to_rules(&domain_refs, &src_scope, WanUnit::Primary)?;
             let base_rules = match current_rules {
                 Some(r) => r,
                 None => fetch_router_status(&target)?.rules,
@@ -556,10 +564,16 @@ impl DualWanApp {
                                             )
                                             .clicked()
                                         {
+                                            let src = if self.apply_all_devices {
+                                                "all".to_string()
+                                            } else {
+                                                self.cfg.pc_ip.trim().to_string()
+                                            };
                                             self.trigger_add_targets(
                                                 ctx,
                                                 proc_item.name,
                                                 proc_item.cidrs,
+                                                src,
                                             );
                                         }
                                     },
@@ -589,7 +603,11 @@ impl DualWanApp {
                         .size(12.0)
                         .color(egui::Color32::from_gray(100)),
                 );
-                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut self.apply_all_devices,
+                    "집 안 모든 기기(PC·노트북·폰)에 공통 적용 (all)",
+                );
+                ui.add_space(6.0);
 
                 let btn_w = ((ui.available_width() - 8.0) / 2.0).max(180.0);
                 for chunk in PRESETS.chunks(2) {
@@ -601,7 +619,12 @@ impl DualWanApp {
                                 .corner_radius(8.0);
                             if ui.add_enabled(can_run, btn).clicked() {
                                 let domains = preset.domains.iter().map(|s| (*s).to_string()).collect();
-                                self.trigger_add_targets(ctx, preset.title.to_string(), domains);
+                                let src = if self.apply_all_devices {
+                                    "all".to_string()
+                                } else {
+                                    self.cfg.pc_ip.trim().to_string()
+                                };
+                                self.trigger_add_targets(ctx, preset.title.to_string(), domains, src);
                             }
                         }
                     });
@@ -626,7 +649,12 @@ impl DualWanApp {
                     if add_clicked {
                         let raw = self.custom_target.trim().to_string();
                         self.custom_target.clear();
-                        self.trigger_add_targets(ctx, raw.clone(), vec![raw]);
+                        let src = if self.apply_all_devices {
+                            "all".to_string()
+                        } else {
+                            self.cfg.pc_ip.trim().to_string()
+                        };
+                        self.trigger_add_targets(ctx, raw.clone(), vec![raw], src);
                     }
                 });
             });
@@ -845,5 +873,19 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.router_ip, "192.168.50.1");
         assert_eq!(cfg.ssh_port, 22);
+    }
+
+    #[test]
+    fn detects_openssh_askpass_invocation_without_flag() {
+        let prompt_args = vec![
+            "asus-dualwan-helper.exe".to_string(),
+            "admin@192.168.50.1's password: ".to_string(),
+        ];
+        assert!(is_askpass_invocation(&prompt_args, true, true));
+        assert!(is_askpass_invocation(&prompt_args, false, true));
+        assert!(!is_askpass_invocation(&prompt_args, false, false));
+
+        let normal_args = vec!["asus-dualwan-helper.exe".to_string()];
+        assert!(!is_askpass_invocation(&normal_args, false, false));
     }
 }

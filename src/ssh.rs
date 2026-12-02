@@ -9,6 +9,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const ASKPASS_ENV: &str = "ASUS_DW_ASKPASS_SECRET";
+pub const ASKPASS_MODE_ENV: &str = "ASUS_DW_ASKPASS_MODE";
 
 #[derive(Debug, Clone)]
 pub struct SshTarget {
@@ -93,6 +94,7 @@ pub fn run_ssh_command(target: &SshTarget, remote_cmd: &str) -> Result<String, S
     cmd.env("SSH_ASKPASS", &exe);
     cmd.env("SSH_ASKPASS_REQUIRE", "force");
     cmd.env("DISPLAY", "asus-dualwan-helper:0");
+    cmd.env(ASKPASS_MODE_ENV, "1");
     cmd.env(ASKPASS_ENV, &target.password);
 
     #[cfg(windows)]
