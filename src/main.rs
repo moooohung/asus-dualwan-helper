@@ -11,8 +11,8 @@ use eframe::egui;
 use presets::{resolve_targets_to_rules, PRESETS};
 use proc_scan::{scan_running_processes, DetectedProcess};
 use rules::{
-    add_rules_dedup, disable_pc_safe_mode, enable_pc_safe_mode, is_pc_safe_mode, RoutingRule,
-    WanUnit, MAX_RULES,
+    add_rules_dedup, disable_pc_safe_mode, enable_pc_safe_mode, is_pc_safe_mode,
+    prune_covered_rules, RoutingRule, WanUnit, MAX_RULES,
 };
 use ssh::{apply_routing_rules, fetch_router_status, InstantPcAction, RouterStatus, SshTarget};
 use std::fs;
@@ -36,6 +36,16 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if args.iter().any(|arg| arg == "--prune-duplicates") {
+        if let Err(err) = run_prune_duplicates_cli() {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "{err}");
+            let _ = stderr.flush();
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([660.0, 820.0])
@@ -48,6 +58,46 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(DualWanApp::new(cc)))),
     )
+}
+
+fn run_prune_duplicates_cli() -> Result<(), String> {
+    let (cfg, password) = load_config(&config_file_path());
+    if password.is_empty() {
+        return Err("저장된 공유기 비밀번호가 없습니다. GUI에서 먼저 연결해 주세요.".to_string());
+    }
+    let target = SshTarget {
+        host: cfg.router_ip.trim().to_string(),
+        port: cfg.ssh_port,
+        username: cfg.username.trim().to_string(),
+        password,
+    };
+    let before = fetch_router_status(&target)?;
+    let (kept, removed) = prune_covered_rules(&before.rules);
+    let mut stdout = std::io::stdout().lock();
+    if removed.is_empty() {
+        let _ = writeln!(stdout, "NO_DUPLICATES COUNT={}", before.rules.len());
+        for rule in &before.rules {
+            let _ = writeln!(stdout, "KEPT: {rule}");
+        }
+        let _ = stdout.flush();
+        return Ok(());
+    }
+    let after = apply_routing_rules(&target, &kept, None, None)?;
+    let _ = writeln!(
+        stdout,
+        "BEFORE={} AFTER={} REMOVED={}",
+        before.rules.len(),
+        after.rules.len(),
+        removed.len()
+    );
+    for rule in &removed {
+        let _ = writeln!(stdout, "REMOVED: {rule}");
+    }
+    for rule in &after.rules {
+        let _ = writeln!(stdout, "KEPT: {rule}");
+    }
+    let _ = stdout.flush();
+    Ok(())
 }
 
 enum BannerKind {
@@ -701,8 +751,31 @@ impl DualWanApp {
                                 if ui.button("취소").clicked() {
                                     self.confirm_clear_all = false;
                                 }
-                            } else if ui.add_enabled(can_run, egui::Button::new("🗑️ 전체 초기화")).clicked() {
-                                self.confirm_clear_all = true;
+                            } else {
+                                if ui.add_enabled(can_run, egui::Button::new("🗑️ 전체 초기화")).clicked() {
+                                    self.confirm_clear_all = true;
+                                }
+                                if ui.add_enabled(can_run, egui::Button::new("🧹 겹치는 규칙 정리")).clicked() {
+                                    if let Some(st) = &self.status {
+                                        let (kept, removed) = prune_covered_rules(&st.rules);
+                                        if removed.is_empty() {
+                                            self.banner = Some((
+                                                BannerKind::Success,
+                                                "중복되거나 겹치는 규칙이 없습니다!".to_string(),
+                                            ));
+                                        } else {
+                                            self.trigger_replace_rules(
+                                                ctx,
+                                                "겹치는 옛날 규칙 정리 중...",
+                                                kept,
+                                                format!(
+                                                    "완료! 겹치는 규칙 {}개를 재부팅 없이 정리했습니다.",
+                                                    removed.len()
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                     });

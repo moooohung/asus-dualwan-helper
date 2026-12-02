@@ -214,6 +214,86 @@ pub fn add_rules_dedup(
     Ok((updated, added))
 }
 
+fn parse_cidr_u32(endpoint: &str) -> Option<(u32, u8)> {
+    if endpoint == "all" {
+        return None;
+    }
+    if let Some((ip_part, prefix_part)) = endpoint.split_once('/') {
+        let ip = Ipv4Addr::from_str(ip_part).ok()?;
+        let prefix: u8 = prefix_part.parse().ok()?;
+        if prefix <= 32 {
+            Some((u32::from(ip), prefix))
+        } else {
+            None
+        }
+    } else {
+        let ip = Ipv4Addr::from_str(endpoint).ok()?;
+        Some((u32::from(ip), 32))
+    }
+}
+
+/// Returns `true` if `broad` covers every IPv4 address represented by `narrow`.
+pub fn endpoint_covers(broad: &str, narrow: &str) -> bool {
+    if broad == "all" {
+        return true;
+    }
+    if narrow == "all" {
+        return false;
+    }
+    let (Some((b_ip, b_prefix)), Some((n_ip, n_prefix))) =
+        (parse_cidr_u32(broad), parse_cidr_u32(narrow))
+    else {
+        return false;
+    };
+    if b_prefix > n_prefix {
+        return false;
+    }
+    let mask = if b_prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - b_prefix)
+    };
+    (b_ip & mask) == (n_ip & mask)
+}
+
+/// Returns `true` if `broad` makes `narrow` redundant on the same WAN unit.
+pub fn rule_covers(broad: &RoutingRule, narrow: &RoutingRule) -> bool {
+    broad.wan == narrow.wan
+        && endpoint_covers(&broad.src, &narrow.src)
+        && endpoint_covers(&broad.dst, &narrow.dst)
+}
+
+/// Removes exact duplicate rules and narrower rules already covered by a broader rule
+/// (e.g., `192.168.50.3 -> 43.202.78.0/24` covered by `all -> 43.200.0.0/14`).
+/// Returns `(kept, removed)`.
+pub fn prune_covered_rules(rules: &[RoutingRule]) -> (Vec<RoutingRule>, Vec<RoutingRule>) {
+    let mut deduped: Vec<RoutingRule> = Vec::with_capacity(rules.len());
+    let mut removed: Vec<RoutingRule> = Vec::new();
+
+    for rule in rules {
+        if deduped.contains(rule) {
+            removed.push(rule.clone());
+        } else {
+            deduped.push(rule.clone());
+        }
+    }
+
+    let mut kept = Vec::with_capacity(deduped.len());
+    for (idx, rule) in deduped.iter().enumerate() {
+        let covered_by_other = deduped
+            .iter()
+            .enumerate()
+            .any(|(j, other)| j != idx && rule_covers(other, rule));
+        if covered_by_other {
+            removed.push(rule.clone());
+        } else {
+            kept.push(rule.clone());
+        }
+    }
+
+    (kept, removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +375,32 @@ mod tests {
     #[test]
     fn converts_ipv4_to_slash24() {
         assert_eq!(ipv4_to_slash24(Ipv4Addr::new(52, 78, 153, 209)), "52.78.153.0/24");
+    }
+
+    #[test]
+    fn prunes_narrow_and_duplicate_rules_covered_by_broader_rules() {
+        let raw = concat!(
+            "<10.6.0.0/24>all>0",
+            "<192.168.50.3>183.110.0.0/24>0",
+            "<192.168.50.3>183.110.0.7>0",
+            "<192.168.50.3>43.202.78.0/24>0",
+            "<192.168.50.3>13.124.0.0/15>0",
+            "<192.168.50.3>1.1.1.1>1",
+            "<all>183.110.0.0/24>0",
+            "<all>43.200.0.0/14>0",
+            "<all>1.1.1.1>0",
+            "<all>183.110.0.0/24>0"
+        );
+        let rules = parse_rulelist(raw).unwrap();
+        let (kept, removed) = prune_covered_rules(&rules);
+
+        assert_eq!(removed.len(), 4);
+        assert_eq!(kept.len(), 6);
+        assert!(kept.contains(&RoutingRule::new("10.6.0.0/24", "all", WanUnit::Primary).unwrap()));
+        assert!(kept.contains(&RoutingRule::new("192.168.50.3", "13.124.0.0/15", WanUnit::Primary).unwrap()));
+        assert!(kept.contains(&RoutingRule::new("192.168.50.3", "1.1.1.1", WanUnit::Secondary).unwrap()));
+        assert!(kept.contains(&RoutingRule::new("all", "183.110.0.0/24", WanUnit::Primary).unwrap()));
+        assert!(kept.contains(&RoutingRule::new("all", "43.200.0.0/14", WanUnit::Primary).unwrap()));
+        assert!(!kept.contains(&RoutingRule::new("192.168.50.3", "43.202.78.0/24", WanUnit::Primary).unwrap()));
     }
 }
